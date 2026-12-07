@@ -10,6 +10,7 @@ It is NOT a medical device and does NOT provide a medical diagnosis or clinical
 decision. Always rely on validated medical equipment and qualified clinicians.
 """
 
+import argparse
 from collections import deque
 import csv
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ import os
 import random
 import threading
 import time
+from urllib.parse import parse_qs, urlparse
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -51,8 +53,25 @@ DISCLAIMER = (
     "Prototype for educational/engineering demonstration."
 )
 
-# Global start time for the built-in simulation cycle
-_SIM_START_TIME = time.monotonic()
+# Demo controller state (used only by simulated read_sensor)
+_SIM_LOCK = threading.Lock()
+_SIM_STATE = {
+    "mode": "auto",             # auto | normal | decline | critical
+    "cycle_start": time.monotonic(),
+    "inject_spike": False,
+}
+
+
+def set_demo_mode(mode):
+    """Switch simulation scenario or inject a one-shot spike for live demos."""
+    with _SIM_LOCK:
+        if mode == "spike":
+            _SIM_STATE["inject_spike"] = True
+            return _SIM_STATE["mode"]
+        if mode in ("auto", "normal", "decline", "critical"):
+            _SIM_STATE["mode"] = mode
+            _SIM_STATE["cycle_start"] = time.monotonic()
+        return _SIM_STATE["mode"]
 
 
 # ---------------------------------------------------------------------------
@@ -61,28 +80,50 @@ _SIM_START_TIME = time.monotonic()
 def read_sensor():
     """
     Simulate a blood pressure monitor returning (systolic, diastolic, heart_rate)
-    at 1 reading/sec. Starts normal (~120/80, HR 72) and gradually declines to
-    ~85/50 (HR 104) over ~140 seconds, holds briefly, then repeats for demos.
+    at 1 reading/sec.
+
+    Auto demo cycle (~110 s loop so an evaluator sees every risk level):
+      -  0s - 12s : Normal baseline (~120/80, HR ~72)        -> NORMAL
+      - 12s - 72s : Gradual decline 120/80 -> 85/50 (HR ~104) -> WATCH -> WARNING -> HYPOTENSION
+      - 72s - 92s : Deep drop to ~68/44 (HR ~120)             -> CRITICAL
+      - 92s - 110s: Hold / cycle restart
 
     To integrate a real sensor (Serial / BLE / MQTT), replace the body of this
     function and return (float_sbp, float_dbp, float_hr).
     """
-    elapsed = (time.monotonic() - _SIM_START_TIME) % 180.0
+    with _SIM_LOCK:
+        if _SIM_STATE["inject_spike"]:
+            _SIM_STATE["inject_spike"] = False
+            return 295.0, 145.0, 160.0  # Out-of-range / spike test artifact
 
-    if elapsed < 20.0:
-        # Phase 1: Baseline normal (~120/80)
+        mode = _SIM_STATE["mode"]
+        elapsed = time.monotonic() - _SIM_STATE["cycle_start"]
+
+    if mode == "normal":
         progress = 0.0
-    elif elapsed < 140.0:
-        # Phase 2: Smooth ease-in/out decline from 120/80 to 85/50 over 120 s
-        t = (elapsed - 20.0) / 120.0
-        progress = 0.5 * (1.0 - math.cos(math.pi * t))
+    elif mode == "critical":
+        progress = 1.48  # ~68/44
+    elif mode == "decline":
+        # Immediate decline from 120/80 -> 85/50 over 60 s, then to 68/44
+        t = min(1.48, (elapsed / 60.0))
+        progress = t
     else:
-        # Phase 3: Hold at hypotensive plateau (~85/50) until cycle restarts
-        progress = 1.0
+        # Auto demo loop (110 s)
+        cyc = elapsed % 110.0
+        if cyc < 12.0:
+            progress = 0.0
+        elif cyc < 72.0:
+            t = (cyc - 12.0) / 60.0
+            progress = 0.5 * (1.0 - math.cos(math.pi * t))
+        elif cyc < 92.0:
+            t = (cyc - 72.0) / 20.0
+            progress = 1.0 + 0.48 * (0.5 * (1.0 - math.cos(math.pi * t)))
+        else:
+            progress = 1.48
 
-    sbp = 120.0 - 35.0 * progress + random.gauss(0.0, 0.8)
-    dbp = 80.0 - 30.0 * progress + random.gauss(0.0, 0.6)
-    hr = 72.0 + 32.0 * progress + random.gauss(0.0, 1.0)
+    sbp = 120.0 - 35.0 * progress + random.gauss(0.0, 0.7)
+    dbp = 80.0 - 30.0 * progress + random.gauss(0.0, 0.5)
+    hr = 72.0 + 32.0 * progress + random.gauss(0.0, 0.9)
 
     return round(sbp, 1), round(dbp, 1), round(hr, 1)
 
@@ -97,9 +138,11 @@ class EdgeBPAnalyzer:
         self.csv_path = csv_path
         self.raw_window = deque(maxlen=FILTER_WINDOW)    # (sbp, dbp, hr)
         self.map_history = deque(maxlen=FILTER_WINDOW)   # (t_min, map_val)
-        self.chart_history = deque(maxlen=120)           # Last 120 s for UI
+        self.chart_history = deque(maxlen=90)            # Last 90 s for UI
+        self.events = deque(maxlen=12)                   # Recent alerts/rejections
 
         self.last_valid = None
+        self.prev_risk = None
         self.consecutive_rejects = 0
         self.sample_count = 0
         self.rejected_count = 0
@@ -110,6 +153,7 @@ class EdgeBPAnalyzer:
             "raw_sbp": None,
             "raw_dbp": None,
             "raw_hr": None,
+            "raw_map": None,
             "sbp": None,
             "dbp": None,
             "hr": None,
@@ -122,7 +166,10 @@ class EdgeBPAnalyzer:
             "reject_reason": "",
             "sample_count": 0,
             "rejected_count": 0,
+            "window_fill": 0,
+            "demo_mode": "auto",
             "history": [],
+            "events": [],
             "disclaimer": DISCLAIMER,
         }
         self._init_csv()
@@ -151,6 +198,10 @@ class EdgeBPAnalyzer:
                     "minutes_to_hypotension",
                     "risk_level",
                 ])
+
+    def _record_event(self, level, message):
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        self.events.appendleft({"time": ts, "level": level, "message": message})
 
     def _validate(self, sbp, dbp, hr):
         """Reject out-of-range physiological readings and sudden spikes."""
@@ -217,9 +268,13 @@ class EdgeBPAnalyzer:
 
         accepted, reason = self._validate(raw_sbp, raw_dbp, raw_hr)
 
+        with _SIM_LOCK:
+            demo_mode = _SIM_STATE["mode"]
+
         if not accepted:
             self.rejected_count += 1
             self.consecutive_rejects += 1
+            self._record_event("REJECTED", f"Artifact blocked: {reason}")
             state = dict(self.latest_state)
             state.update({
                 "timestamp": now_iso,
@@ -230,6 +285,8 @@ class EdgeBPAnalyzer:
                 "reject_reason": reason,
                 "sample_count": self.sample_count,
                 "rejected_count": self.rejected_count,
+                "demo_mode": demo_mode,
+                "events": list(self.events),
             })
             self.latest_state = state
             self._append_csv(state)
@@ -246,7 +303,7 @@ class EdgeBPAnalyzer:
         filt_dbp = sum(x[1] for x in self.raw_window) / n
         filt_hr = sum(x[2] for x in self.raw_window) / n
 
-        # Mean Arterial Pressure: MAP = (SBP + 2 * DBP) / 3
+        raw_map = (raw_sbp + 2.0 * raw_dbp) / 3.0
         map_val = (filt_sbp + 2.0 * filt_dbp) / 3.0
         self.map_history.append((t_min, map_val))
 
@@ -266,9 +323,17 @@ class EdgeBPAnalyzer:
             filt_sbp, map_val, slope, predicted_map_5min
         )
 
+        if risk_level != self.prev_risk:
+            self._record_event(
+                risk_level,
+                f"State -> {risk_level} (BP {filt_sbp:.0f}/{filt_dbp:.0f}, MAP {map_val:.1f})",
+            )
+            self.prev_risk = risk_level
+
         self.chart_history.append({
             "t": round(t_min * 60.0, 1),
             "map": round(map_val, 1),
+            "raw_map": round(raw_map, 1),
             "sbp": round(filt_sbp, 1),
             "dbp": round(filt_dbp, 1),
         })
@@ -278,6 +343,7 @@ class EdgeBPAnalyzer:
             "raw_sbp": raw_sbp,
             "raw_dbp": raw_dbp,
             "raw_hr": raw_hr,
+            "raw_map": round(raw_map, 1),
             "sbp": round(filt_sbp, 1),
             "dbp": round(filt_dbp, 1),
             "hr": round(filt_hr, 1),
@@ -292,7 +358,10 @@ class EdgeBPAnalyzer:
             "reject_reason": "",
             "sample_count": self.sample_count,
             "rejected_count": self.rejected_count,
+            "window_fill": n,
+            "demo_mode": demo_mode,
             "history": list(self.chart_history),
+            "events": list(self.events),
             "disclaimer": DISCLAIMER,
         }
         self.latest_state = state
@@ -331,68 +400,109 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <title>Edge BP &amp; Hypotension Early-Warning Monitor</title>
 <style>
   :root {
-    --bg: #0f172a; --card: #1e293b; --text: #f8fafc; --muted: #94a3b8;
-    --normal: #16a34a; --watch: #eab308; --warning: #f97316;
-    --hypo: #ef4444; --critical: #b91c1c;
+    --bg: #0b1120; --card: #162032; --border: #26354d;
+    --text: #f8fafc; --muted: #94a3b8;
+    --normal: #16a34a; --watch: #ca8a04; --warning: #ea580c;
+    --hypo: #dc2626; --critical: #991b1b;
   }
   * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-  body { margin: 0; padding: 20px; background: var(--bg); color: var(--text); }
-  .wrap { max-width: 960px; margin: 0 auto; }
+  body { margin: 0; padding: 18px; background: var(--bg); color: var(--text); }
+  .wrap { max-width: 1060px; margin: 0 auto; }
   .banner {
-    background: #334155; border-left: 4px solid #38bdf8; padding: 10px 14px;
-    border-radius: 6px; font-size: 0.85rem; color: #e2e8f0; margin-bottom: 16px;
+    background: #1e293b; border-left: 4px solid #38bdf8; padding: 10px 14px;
+    border-radius: 8px; font-size: 0.85rem; color: #e2e8f0; margin-bottom: 14px;
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
   }
   .risk-bar {
-    padding: 18px 22px; border-radius: 10px; display: flex;
-    justify-content: space-between; align-items: center; margin-bottom: 16px;
+    padding: 18px 22px; border-radius: 12px; display: flex;
+    justify-content: space-between; align-items: center; margin-bottom: 14px;
     background: var(--normal); transition: background 0.3s ease;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.3);
   }
-  .risk-label { font-size: 1.8rem; font-weight: 800; letter-spacing: 0.5px; }
+  .risk-bar.pulse { animation: pulse 1.1s infinite; }
+  @keyframes pulse { 0%,100% { filter: brightness(1); } 50% { filter: brightness(1.22); } }
+  .risk-label { font-size: 2rem; font-weight: 800; letter-spacing: 0.5px; }
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center;
+  }
+  .btn {
+    background: #1e293b; color: #e2e8f0; border: 1px solid var(--border);
+    padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 0.82rem; font-weight: 600;
+  }
+  .btn:hover { background: #27364f; }
+  .btn.active { border-color: #38bdf8; color: #38bdf8; background: #0f2942; }
+  .btn.warn { border-color: #f97316; color: #fdba74; }
   .grid {
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-    gap: 14px; margin-bottom: 16px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px; margin-bottom: 14px;
   }
-  .card { background: var(--card); padding: 16px; border-radius: 10px; }
-  .label { font-size: 0.8rem; color: var(--muted); text-transform: uppercase; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    padding: 15px; border-radius: 10px;
+  }
+  .label { font-size: 0.76rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
   .value { font-size: 1.9rem; font-weight: 700; margin-top: 6px; }
-  .sub { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
-  svg { width: 100%; height: 180px; background: #0b1120; border-radius: 8px; }
-  .footer { font-size: 0.8rem; color: var(--muted); margin-top: 10px; }
+  .sub { font-size: 0.82rem; color: var(--muted); margin-top: 5px; }
+  .two-col { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
+  @media (max-width: 820px) { .two-col { grid-template-columns: 1fr; } }
+  svg { width: 100%; height: 220px; background: #090e1a; border-radius: 8px; display: block; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 0.78rem; color: var(--muted); margin-top: 8px; }
+  .events { max-height: 220px; overflow-y: auto; font-size: 0.8rem; }
+  .ev { padding: 6px 0; border-bottom: 1px solid var(--border); display: flex; gap: 8px; }
+  .badge {
+    padding: 2px 6px; border-radius: 4px; font-weight: 700; font-size: 0.7rem;
+    min-width: 82px; text-align: center; background: #334155;
+  }
+  .footer { font-size: 0.8rem; color: var(--muted); margin-top: 12px; }
+  a { color: #38bdf8; text-decoration: none; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="banner">
-    <strong>DISCLAIMER:</strong> Early-warning screening aid only — NOT a medical diagnosis.
-    All analytics run locally on the edge server (no cloud).
+    <div>
+      <strong>DISCLAIMER:</strong> Early-warning screening aid only — NOT a medical diagnosis.
+      100% Local Edge Analytics (No Cloud).
+    </div>
+    <button id="audioBtn" class="btn" onclick="toggleAudio()">Alarm Sound: OFF</button>
   </div>
 
   <div id="riskBar" class="risk-bar">
     <div>
-      <div style="font-size:0.8rem; opacity:0.9;">EDGE RISK CLASSIFICATION</div>
+      <div style="font-size:0.78rem; opacity:0.9;">EDGE RISK CLASSIFICATION</div>
       <div id="riskLevel" class="risk-label">INITIALIZING...</div>
     </div>
     <div style="text-align:right;">
-      <div id="clock" style="font-size:0.9rem;">--</div>
-      <div id="counts" style="font-size:0.8rem; opacity:0.9;">Samples: 0</div>
+      <div id="clock" style="font-size:0.95rem; font-weight:600;">--</div>
+      <div id="counts" style="font-size:0.82rem; opacity:0.92;">Samples: 0</div>
     </div>
+  </div>
+
+  <div class="controls">
+    <span style="font-size:0.8rem; color:var(--muted); margin-right:4px;">Demo Controls:</span>
+    <button id="btn-auto" class="btn active" onclick="setMode('auto')">Auto Demo Cycle</button>
+    <button id="btn-normal" class="btn" onclick="setMode('normal')">Normal (~120/80)</button>
+    <button id="btn-decline" class="btn" onclick="setMode('decline')">Trigger Decline</button>
+    <button id="btn-critical" class="btn" onclick="setMode('critical')">Critical (~68/44)</button>
+    <button class="btn warn" onclick="setMode('spike')">Inject Spike Artifact</button>
+    <a class="btn" href="/log.csv" download="bp_edge_log.csv">Download CSV Log</a>
   </div>
 
   <div class="grid">
     <div class="card">
-      <div class="label">Current BP (Filtered)</div>
+      <div class="label">Current BP (30-Sample Filtered)</div>
       <div id="bp" class="value">-- / --</div>
       <div id="hr" class="sub">HR: -- bpm</div>
     </div>
     <div class="card">
-      <div class="label">Mean Arterial Pressure</div>
+      <div class="label">Mean Arterial Pressure (MAP)</div>
       <div id="map" class="value">--</div>
       <div id="slope" class="sub">Trend: -- mmHg/min</div>
     </div>
     <div class="card">
       <div class="label">Predicted MAP (+5 min)</div>
       <div id="predMap" class="value">--</div>
-      <div class="sub">Hypotension cutoff: 65 mmHg</div>
+      <div class="sub">Cutoff: 65 mmHg (Critical: 55)</div>
     </div>
     <div class="card">
       <div class="label">Est. Time to Hypotension</div>
@@ -401,14 +511,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <div class="card">
-    <div class="label" style="margin-bottom:8px;">MAP Trend (30-Sample Filtered, mmHg) &mdash; Red Line = 65 mmHg</div>
-    <svg id="chart" viewBox="0 0 600 180" preserveAspectRatio="none"></svg>
+  <div class="two-col">
+    <div class="card">
+      <div class="label" style="margin-bottom:8px;">
+        Real-Time MAP &amp; 5-Min Linear Forecast (mmHg)
+      </div>
+      <svg id="chart" viewBox="0 0 640 220" preserveAspectRatio="none"></svg>
+      <div class="legend">
+        <span style="color:#38bdf8;">&#9644; Filtered MAP</span>
+        <span style="color:#64748b;">&#9679; Raw Sensor MAP</span>
+        <span style="color:#facc15;">- - 5-Min Forecast</span>
+        <span style="color:#ef4444;">- - 65 mmHg Cutoff</span>
+        <span style="color:#991b1b;">- - 55 mmHg Critical</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label" style="margin-bottom:8px;">Edge Alert &amp; Rejection Log</div>
+      <div id="events" class="events"></div>
+    </div>
   </div>
 
   <div class="footer">
-    JSON API: <a href="/data" style="color:#38bdf8;">/data</a> &bull;
-    CSV Log: <code>bp_edge_log.csv</code> &bull; Auto-refreshing every 1s
+    Endpoints: <a href="/data">/data</a> (Live JSON) &bull;
+    <a href="/log.csv">/log.csv</a> (CSV Download) &bull;
+    Local file: <code>bp_edge_log.csv</code> &bull; Window: <span id="winFill">0</span>/30
   </div>
 </div>
 
@@ -421,22 +548,70 @@ const RISK_COLORS = {
   CRITICAL: "#991b1b"
 };
 
-function renderChart(history) {
+let audioEnabled = false;
+let audioCtx = null;
+
+function toggleAudio() {
+  audioEnabled = !audioEnabled;
+  if (audioEnabled && !audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  document.getElementById("audioBtn").textContent =
+    audioEnabled ? "Alarm Sound: ON" : "Alarm Sound: OFF";
+}
+
+function beep(freq) {
+  if (!audioEnabled || !audioCtx) return;
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = "sine";
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.18);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.2);
+}
+
+async function setMode(mode) {
+  await fetch(`/control?mode=${encodeURIComponent(mode)}`);
+  refresh();
+}
+
+function renderChart(history, pred5m) {
   const svg = document.getElementById("chart");
   if (!history || history.length < 2) { svg.innerHTML = ""; return; }
-  const W = 600, H = 180, minY = 45, maxY = 115;
+  const W = 640, H = 220, minY = 40, maxY = 115;
   const yOf = v => H - ((Math.max(minY, Math.min(maxY, v)) - minY) / (maxY - minY)) * H;
 
-  const threshY = yOf(65);
+  const histW = W * 0.78; // Reserve right 22% for 5-min forecast cone
   const pts = history.map((pt, i) => {
-    const x = (i / Math.max(1, history.length - 1)) * W;
+    const x = (i / Math.max(1, history.length - 1)) * histW;
     return `${x.toFixed(1)},${yOf(pt.map).toFixed(1)}`;
   }).join(" ");
 
+  const rawDots = history.map((pt, i) => {
+    const x = (i / Math.max(1, history.length - 1)) * histW;
+    return `<circle cx="${x.toFixed(1)}" cy="${yOf(pt.raw_map).toFixed(1)}" r="2" fill="#64748b" opacity="0.65" />`;
+  }).join("");
+
+  const lastPt = history[history.length - 1];
+  const forecastLine = pred5m !== null
+    ? `<line x1="${histW.toFixed(1)}" y1="${yOf(lastPt.map).toFixed(1)}" x2="${W}" y2="${yOf(pred5m).toFixed(1)}"
+             stroke="#facc15" stroke-width="2.2" stroke-dasharray="5,4" />`
+    : "";
+
+  const y65 = yOf(65), y55 = yOf(55);
   svg.innerHTML = `
-    <line x1="0" y1="${threshY}" x2="${W}" y2="${threshY}"
-          stroke="#ef4444" stroke-width="1.5" stroke-dasharray="6,4" />
+    <line x1="0" y1="${y65}" x2="${W}" y2="${y65}" stroke="#ef4444" stroke-width="1.3" stroke-dasharray="6,4" />
+    <text x="6" y="${y65 - 4}" fill="#ef4444" font-size="11">65 mmHg</text>
+    <line x1="0" y1="${y55}" x2="${W}" y2="${y55}" stroke="#991b1b" stroke-width="1.3" stroke-dasharray="4,4" />
+    <text x="6" y="${y55 - 4}" fill="#fca5a5" font-size="11">55 mmHg</text>
+    <line x1="${histW}" y1="0" x2="${histW}" y2="${H}" stroke="#334155" stroke-width="1" />
+    ${rawDots}
     <polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${pts}" />
+    ${forecastLine}
   `;
 }
 
@@ -444,12 +619,21 @@ async function refresh() {
   try {
     const res = await fetch("/data");
     const d = await res.json();
+
     const bar = document.getElementById("riskBar");
     bar.style.background = RISK_COLORS[d.risk_level] || "#334155";
+    bar.classList.toggle("pulse", d.risk_level === "HYPOTENSION" || d.risk_level === "CRITICAL");
+
     document.getElementById("riskLevel").textContent = d.risk_level;
     document.getElementById("clock").textContent = new Date(d.timestamp).toLocaleTimeString();
     document.getElementById("counts").textContent =
-      `Samples: ${d.sample_count} (Rejected: ${d.rejected_count})`;
+      `Samples: ${d.sample_count} | Rejected: ${d.rejected_count}`;
+    document.getElementById("winFill").textContent = d.window_fill;
+
+    ["auto", "normal", "decline", "critical"].forEach(m => {
+      const el = document.getElementById(`btn-${m}`);
+      if (el) el.classList.toggle("active", d.demo_mode === m);
+    });
 
     document.getElementById("bp").textContent =
       d.sbp !== null ? `${d.sbp} / ${d.dbp}` : "-- / --";
@@ -474,7 +658,19 @@ async function refresh() {
       ? `Raw: ${d.raw_sbp}/${d.raw_dbp} HR ${d.raw_hr}`
       : `REJECTED: ${d.reject_reason}`;
 
-    renderChart(d.history);
+    renderChart(d.history, d.predicted_map_5min);
+
+    const evBox = document.getElementById("events");
+    evBox.innerHTML = (d.events || []).map(ev => `
+      <div class="ev">
+        <span style="color:#64748b;">${ev.time}</span>
+        <span class="badge" style="background:${RISK_COLORS[ev.level] || '#475569'}">${ev.level}</span>
+        <span>${ev.message}</span>
+      </div>
+    `).join("") || '<div style="color:#64748b;">No events yet.</div>';
+
+    if (d.risk_level === "WARNING") beep(660);
+    if (d.risk_level === "HYPOTENSION" || d.risk_level === "CRITICAL") beep(880);
   } catch (err) {
     console.error("Dashboard poll error:", err);
   }
@@ -490,14 +686,15 @@ setInterval(refresh, 1000);
 def make_handler(analyzer, lock):
     class EdgeRequestHandler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path == "/" or self.path.startswith("/?"):
+            parsed = urlparse(self.path)
+            if parsed.path == "/":
                 body = DASHBOARD_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif self.path == "/data":
+            elif parsed.path == "/data":
                 with lock:
                     payload = json.dumps(analyzer.latest_state).encode("utf-8")
                 self.send_response(200)
@@ -506,6 +703,29 @@ def make_handler(analyzer, lock):
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
+            elif parsed.path == "/control":
+                params = parse_qs(parsed.query)
+                mode = params.get("mode", [""])[0]
+                active_mode = set_demo_mode(mode)
+                payload = json.dumps({"ok": True, "mode": active_mode}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            elif parsed.path == "/log.csv":
+                with lock:
+                    if os.path.exists(analyzer.csv_path):
+                        with open(analyzer.csv_path, "rb") as f:
+                            data = f.read()
+                    else:
+                        data = b""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="bp_edge_log.csv"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             else:
                 self.send_error(404, "Not Found")
 
@@ -521,22 +741,114 @@ def sensor_loop(analyzer, lock, stop_event):
         sbp, dbp, hr = read_sensor()
         with lock:
             state = analyzer.process_reading(sbp, dbp, hr)
+        status = "OK" if state["accepted"] else f"REJECTED({state['reject_reason']})"
         print(
-            f"[{state['risk_level']:11s}] BP={state['sbp']}/{state['dbp']} "
-            f"HR={state['hr']} MAP={state['map']} "
-            f"Slope={state['slope_per_min']:+.2f}/min "
-            f"Pred5m={state['predicted_map_5min']} "
-            f"TTH={state['minutes_to_hypotension']} min"
+            f"[{state['risk_level']:11s}] {status:14s} "
+            f"BP={state['sbp']}/{state['dbp']} HR={state['hr']} "
+            f"MAP={state['map']} Slope={state['slope_per_min']:+.2f}/min "
+            f"Pred5m={state['predicted_map_5min']} TTH={state['minutes_to_hypotension']}m"
         )
         stop_event.wait(SAMPLE_INTERVAL_SEC)
 
 
+# ---------------------------------------------------------------------------
+# 4. Self-Verification Suite (--test)
+# ---------------------------------------------------------------------------
+def run_self_tests():
+    """Verify validation, filtering, regression prediction, risk levels, CSV & HTTP."""
+    import http.client
+
+    test_csv = "_self_test_bp_log.csv"
+    if os.path.exists(test_csv):
+        os.remove(test_csv)
+
+    fake_t = [1000.0]
+    orig_monotonic = time.monotonic
+    time.monotonic = lambda: fake_t[0]
+    _SIM_STATE["cycle_start"] = 1000.0
+    _SIM_STATE["mode"] = "auto"
+
+    try:
+        analyzer = EdgeBPAnalyzer(test_csv)
+
+        for sec in range(8):
+            fake_t[0] = 1000.0 + sec
+            st = analyzer.process_reading(120.0, 80.0, 72.0)
+        assert st["risk_level"] == "NORMAL", st
+
+        # Spike & range rejection
+        assert not analyzer.process_reading(350.0, 80.0, 72.0)["accepted"]
+        assert not analyzer.process_reading(190.0, 80.0, 72.0)["accepted"]
+
+        seen = set()
+        for sec in range(8, 105):
+            fake_t[0] = 1000.0 + sec
+            sbp, dbp, hr = read_sensor()
+            st = analyzer.process_reading(sbp, dbp, hr)
+            seen.add(st["risk_level"])
+
+        assert {"NORMAL", "WATCH", "WARNING", "HYPOTENSION", "CRITICAL"} == seen, seen
+    finally:
+        time.monotonic = orig_monotonic
+
+    lock = threading.Lock()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(analyzer, lock))
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/")
+        r_root = conn.getresponse()
+        r_root.read()
+        assert r_root.status == 200
+
+        conn.request("GET", "/data")
+        r_data = conn.getresponse()
+        payload = json.loads(r_data.read().decode("utf-8"))
+        assert r_data.status == 200 and payload["rejected_count"] == 2
+
+        conn.request("GET", "/log.csv")
+        r_csv = conn.getresponse()
+        csv_text = r_csv.read().decode("utf-8")
+        assert r_csv.status == 200 and "predicted_map_5min" in csv_text
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        if os.path.exists(test_csv):
+            os.remove(test_csv)
+
+    print("SELF-TEST PASSED: All 5 risk levels, spike rejection, CSV & HTTP verified.")
+
+
 def main():
+    parser = argparse.ArgumentParser(
+        description="Edge Blood Pressure Monitor & Hypotension Predictor"
+    )
+    parser.add_argument(
+        "--test",
+        action="store_true",
+        help="Run automated verification suite and exit",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=PORT,
+        help=f"HTTP server port (default: {PORT})",
+    )
+    args = parser.parse_args()
+
+    if args.test:
+        run_self_tests()
+        return
+
     print("=" * 72)
     print("Edge Blood Pressure Monitor & Hypotension Predictor")
     print(f"DISCLAIMER: {DISCLAIMER}")
-    print(f"Dashboard : http://localhost:{PORT}/")
-    print(f"JSON API  : http://localhost:{PORT}/data")
+    print(f"Dashboard : http://localhost:{args.port}/")
+    print(f"JSON API  : http://localhost:{args.port}/data")
+    print(f"CSV Export: http://localhost:{args.port}/log.csv")
     print(f"CSV Log   : {os.path.abspath(CSV_LOG_FILE)}")
     print("Press Ctrl+C to stop.")
     print("=" * 72)
@@ -550,7 +862,7 @@ def main():
     )
     worker.start()
 
-    server = ThreadingHTTPServer((HOST, PORT), make_handler(analyzer, lock))
+    server = ThreadingHTTPServer((HOST, args.port), make_handler(analyzer, lock))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
