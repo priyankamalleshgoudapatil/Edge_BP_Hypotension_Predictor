@@ -82,11 +82,12 @@ def read_sensor():
     Simulate a blood pressure monitor returning (systolic, diastolic, heart_rate)
     at 1 reading/sec.
 
-    Auto demo cycle (~110 s loop so an evaluator sees every risk level):
-      -  0s - 12s : Normal baseline (~120/80, HR ~72)        -> NORMAL
-      - 12s - 72s : Gradual decline 120/80 -> 85/50 (HR ~104) -> WATCH -> WARNING -> HYPOTENSION
-      - 72s - 92s : Deep drop to ~68/44 (HR ~120)             -> CRITICAL
-      - 92s - 110s: Hold / cycle restart
+    Auto demo cycle (~120 s loop so an evaluator sees every risk level):
+      -   0s -  12s : Normal baseline (~120/80, HR ~72)        -> NORMAL
+      -  12s -  72s : Gradual decline 120/80 -> 85/50 (HR ~104) -> WATCH -> WARNING -> HYPOTENSION
+      -  72s -  92s : Deep drop to ~68/44 (HR ~120)             -> CRITICAL
+      -  92s - 100s : Hold critical plateau (~68/44)
+      - 100s - 120s : Smooth recovery back to ~120/80 (no step-jump artifacts)
 
     To integrate a real sensor (Serial / BLE / MQTT), replace the body of this
     function and return (float_sbp, float_dbp, float_hr).
@@ -108,8 +109,8 @@ def read_sensor():
         t = min(1.48, (elapsed / 60.0))
         progress = t
     else:
-        # Auto demo loop (110 s)
-        cyc = elapsed % 110.0
+        # Auto demo loop (120 s with smooth recovery)
+        cyc = elapsed % 120.0
         if cyc < 12.0:
             progress = 0.0
         elif cyc < 72.0:
@@ -118,8 +119,11 @@ def read_sensor():
         elif cyc < 92.0:
             t = (cyc - 72.0) / 20.0
             progress = 1.0 + 0.48 * (0.5 * (1.0 - math.cos(math.pi * t)))
-        else:
+        elif cyc < 100.0:
             progress = 1.48
+        else:
+            t = (cyc - 100.0) / 20.0
+            progress = 1.48 * (1.0 - 0.5 * (1.0 - math.cos(math.pi * t)))
 
     sbp = 120.0 - 35.0 * progress + random.gauss(0.0, 0.7)
     dbp = 80.0 - 30.0 * progress + random.gauss(0.0, 0.5)
@@ -746,7 +750,8 @@ def sensor_loop(analyzer, lock, stop_event):
             f"[{state['risk_level']:11s}] {status:14s} "
             f"BP={state['sbp']}/{state['dbp']} HR={state['hr']} "
             f"MAP={state['map']} Slope={state['slope_per_min']:+.2f}/min "
-            f"Pred5m={state['predicted_map_5min']} TTH={state['minutes_to_hypotension']}m"
+            f"Pred5m={state['predicted_map_5min']} TTH={state['minutes_to_hypotension']}m",
+            flush=True,
         )
         stop_event.wait(SAMPLE_INTERVAL_SEC)
 
